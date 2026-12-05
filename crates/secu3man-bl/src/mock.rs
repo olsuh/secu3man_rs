@@ -244,4 +244,9 @@ impl Transport for MockBootloader {
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    fn discard_input(&mut self) -> Result<(), Self::Error> {
+        self.responses.clear();
+        Ok(())
+    }
 }

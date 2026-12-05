@@ -20,6 +20,14 @@ pub trait Transport {
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Отбрасывает уже принятые, но не прочитанные байты.
+    ///
+    /// Вызывается перед повтором, чтобы хвост неудачного ответа не был принят
+    /// за начало нового.
+    fn discard_input(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Задержки протокола, заменяемые в тестах.
@@ -41,6 +49,10 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         (**self).flush()
+    }
+
+    fn discard_input(&mut self) -> Result<(), Self::Error> {
+        (**self).discard_input()
     }
 }
 
@@ -222,6 +234,8 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         for attempt in 0..attempts {
             if attempt > 0 {
                 self.delay.delay_ms(self.config.retry_delay_ms);
+                // Хвост неудачного ответа не должен попасть в новую попытку.
+                let _ = self.transport.discard_input();
             }
 
             match operation(&mut self.transport, &mut self.delay, &self.config) {

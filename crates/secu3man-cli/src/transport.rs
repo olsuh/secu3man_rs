@@ -271,6 +271,13 @@ mod windows_serial {
             // WriteFile синхронный; отдельный flush не нужен.
             Ok(())
         }
+
+        fn discard_input(&mut self) -> Result<(), Self::Error> {
+            unsafe {
+                PurgeComm(self.handle, PURGE_RXCLEAR);
+            }
+            Ok(())
+        }
     }
 }
 
