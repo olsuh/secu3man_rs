@@ -1,0 +1,13 @@
+[package]
+name = "secu3man-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI загрузчика SECU-3"
+
+[dependencies]
+secu3man-bl = { path = "../secu3man-bl" }
+
+[[bin]]
+name = "secu3man_rs"
+path = "src/main.rs"

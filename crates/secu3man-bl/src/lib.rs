@@ -1,0 +1,30 @@
+//! Протокол загрузчика SECU-3 для ATmega1284P.
+//!
+//! Формат команд взят из `seculdr.asm` v2.2 (`ashabelnikov/secu3bld`) и
+//! `secu3man/sources/io-core/BootLoader.cpp`:
+//!
+//! | команда | направление | смысл |
+//! |---|---|---|
+//! | `!P` + 3 HEX (страница) + 512 HEX | → | записать страницу 256 байт |
+//! | `!R` + 3 HEX (страница) | →← | прочитать страницу |
+//! | `!Y` + 2 HEX (блок) | →← | прочитать 32 байта EEPROM |
+//! | `!Z` + 2 HEX (блок) + 64 HEX | → | записать 32 байта EEPROM |
+//! | `!J` / `!W` | →← | весь EEPROM классическим режимом |
+//! | `!I` | →← | 24-байтовая строка версии |
+//! | `!T` | →← | выход из загрузчика (`<` `@`) |
+//!
+//! Ответ начинается с `<`; числа и данные передаются ASCII HEX, контрольная
+//! сумма — XOR двоичных байт, два ASCII HEX-символа.
+//!
+//! Клиент не пишет в последние 2 КиБ flash: там находится сам загрузчик.
+
+pub mod client;
+pub mod codec;
+pub mod mock;
+
+pub use client::{Bootloader, Config, Delay, Error, StdDelay, Transport};
+pub use codec::{
+    EEPROM_BLOCK_COUNT, EEPROM_BLOCK_SIZE, EEPROM_SIZE, FLASH_APP_SIZE,
+    FLASH_BOOTLOADER_FIRST_PAGE, FLASH_BOOTLOADER_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE,
+    FLASH_TOTAL_SIZE, SIGNATURE_LEN,
+};

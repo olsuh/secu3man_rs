@@ -1,0 +1,8 @@
+[package]
+name = "secu3man-bl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Протокол загрузчика SECU-3 (seculdr.asm v2.2) без привязки к транспорту"
+
+[dependencies]
