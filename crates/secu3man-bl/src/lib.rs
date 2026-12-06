@@ -21,10 +21,15 @@
 pub mod client;
 pub mod codec;
 pub mod mock;
+pub mod params;
 
 pub use client::{Bootloader, Config, Delay, Error, StdDelay, Transport};
 pub use codec::{
     EEPROM_BLOCK_COUNT, EEPROM_BLOCK_SIZE, EEPROM_SIZE, FLASH_APP_SIZE,
     FLASH_BOOTLOADER_FIRST_PAGE, FLASH_BOOTLOADER_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE,
     FLASH_TOTAL_SIZE, SIGNATURE_LEN,
+};
+pub use params::{
+    parse_eeprom, parse_eeprom_or_record, parse_record, CkpsCompatibilityError, ParameterError,
+    TownV49Parameters,
 };

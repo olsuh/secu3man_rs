@@ -55,6 +55,14 @@ impl MockBootloader {
         mock
     }
 
+    /// Загружает образ EEPROM (не больше 4 КиБ, дополняется `0xFF`).
+    pub fn with_eeprom(image: &[u8]) -> Self {
+        let mut mock = Self::new();
+        let count = image.len().min(mock.eeprom.len());
+        mock.eeprom[..count].copy_from_slice(&image[..count]);
+        mock
+    }
+
     fn respond(&mut self, bytes: &[u8]) {
         self.responses.extend(bytes);
     }

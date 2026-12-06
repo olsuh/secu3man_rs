@@ -8,6 +8,10 @@ mod transport;
 
 use secu3man_bl::client::{Bootloader, Config, StdDelay, Transport};
 use secu3man_bl::mock::MockBootloader;
+use secu3man_bl::params::{
+    parse_eeprom, parse_eeprom_or_record, TownV49Parameters, TOWN_V49_RECORD_OFFSET,
+    TOWN_V49_RECORD_SIZE,
+};
 use secu3man_bl::{
     EEPROM_SIZE, FLASH_APP_SIZE, FLASH_BOOTLOADER_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE,
     FLASH_TOTAL_SIZE,
@@ -65,6 +69,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Разбор локального файла не требует порта.
+    if command == "check-params" {
+        return command_check_params(&options);
+    }
+
     let transport = open_transport(&options)?;
     let mut client = Bootloader::new(transport, StdDelay, Config::default());
 
@@ -74,6 +83,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "write-flash" => command_write_flash(&mut client, &options),
         "read-eeprom" => command_read_eeprom(&mut client, &options),
         "write-eeprom" => command_write_eeprom(&mut client, &options),
+        "read-params" | "params" => command_read_params(&mut client, &options),
         "exit" => {
             client.exit()?;
             eprintln!("загрузчик вышел, плата перезапускается");
@@ -270,6 +280,99 @@ fn command_read_eeprom(client: &mut Client, options: &Options) -> Result<(), Box
     Ok(())
 }
 
+fn command_read_params(client: &mut Client, options: &Options) -> Result<(), Box<dyn Error>> {
+    let image = if options.classic {
+        client.read_eeprom_classic()?
+    } else {
+        client.read_eeprom()?
+    };
+    let params = parse_eeprom(&image)?;
+
+    if let Some(path) = &options.output {
+        let start = TOWN_V49_RECORD_OFFSET;
+        let end = start + TOWN_V49_RECORD_SIZE;
+        fs::write(path, &image[start..end])?;
+        eprintln!(
+            "запись TOWN_V49: {} байт в {}",
+            TOWN_V49_RECORD_SIZE,
+            path.display()
+        );
+    }
+
+    print_town_v49(&params);
+    Ok(())
+}
+
+fn command_check_params(options: &Options) -> Result<(), Box<dyn Error>> {
+    let path = options
+        .input
+        .as_ref()
+        .ok_or("для check-params нужен --input")?;
+    let data = fs::read(path)?;
+    let params = parse_eeprom_or_record(&data)?;
+    eprintln!(
+        "файл {}: {} байт, CRC записи верный",
+        path.display(),
+        data.len()
+    );
+    print_town_v49(&params);
+    Ok(())
+}
+
+fn print_town_v49(params: &TownV49Parameters) {
+    println!("Запись TOWN_V49 (SECU-3 v4.9), EEPROM offset 1, payload 576 байт");
+    println!("CRC-16: 0x{:04X} — верный", params.crc);
+    println!();
+    println!("CKPS:");
+    println!("  зубьев на оборот: {}", params.wheel_teeth);
+    println!("  отсутствующих зубьев: {}", params.missing_teeth);
+    println!("  логических каналов: {}", params.channel_count);
+    println!("  базовый зуб ВМТ: {}", params.base_tdc_cog);
+    println!("  импульс зажигания: {} зубьев", params.ignition_cogs);
+    println!(
+        "  порог пропуска: {} Q8 ({:.3} периода)",
+        params.missing_threshold_factor,
+        params.missing_threshold()
+    );
+    println!(
+        "  skip_teeth: {} (значение v4.9 по умолчанию, в params_t не хранится)",
+        params.skip_teeth
+    );
+    match params.check_ckps() {
+        Ok(()) => println!("  геометрия: поддерживается декодером CKPS"),
+        Err(error) => println!("  геометрия: НЕ поддерживается — {error}"),
+    }
+    println!();
+    println!("Впрыск (углы в градусах, в C хранятся ×16):");
+    println!(
+        "  рабочий режим: бензин {:.1}°, газ {:.1}°",
+        TownV49Parameters::degrees_x16(params.injection_timing_running_x16[0]),
+        TownV49Parameters::degrees_x16(params.injection_timing_running_x16[1])
+    );
+    println!(
+        "  прокрутка:     бензин {:.1}°, газ {:.1}°",
+        TownV49Parameters::degrees_x16(params.injection_timing_cranking_x16[0]),
+        TownV49Parameters::degrees_x16(params.injection_timing_cranking_x16[1])
+    );
+    for (fuel, name) in ["бензин", "газ"].iter().enumerate() {
+        println!(
+            "  {}: {} впрыска, режим «{}», точка «{}»",
+            name,
+            params.injection_squirts(fuel).unwrap_or(0),
+            params.injection_mode_name(fuel).unwrap_or("неизвестный"),
+            params
+                .injection_angle_mode_name(fuel)
+                .unwrap_or("неизвестная")
+        );
+    }
+    println!(
+        "  сырые inj_anglespec=0x{:02X}, inj_config=0x{:02X}/0x{:02X}",
+        params.injection_angle_spec, params.injection_config[0], params.injection_config[1]
+    );
+    println!();
+    println!("Запись только прочитана и разобрана; в EEPROM ничего не записано.");
+}
+
 fn command_write_eeprom(client: &mut Client, options: &Options) -> Result<(), Box<dyn Error>> {
     if !options.yes && !options.dry_run {
         return Err("запись EEPROM требует явного --yes".into());
@@ -345,7 +448,14 @@ secu3man_rs — загрузчик SECU-3 (ATmega1284P, протокол seculdr
               [--classic]       классический режим !J вместо блоков !Y
   write-eeprom -i FILE --yes    записать EEPROM 4 КиБ
               [--classic] [--pad] [--dry-run] [--no-verify]
+  read-params                   прочитать EEPROM и разобрать запись TOWN_V49
+              [-o FILE]         сохранить 578-байтовую запись
+              [--classic]
+  check-params -i FILE          разобрать дамп EEPROM или готовую запись
   exit                          выйти из загрузчика (!T)
+
+Параметры (read-params/check-params) только читаются: команды ничего
+не пишут в EEPROM, flash и не применяют настройки к двигателю.
 
 Безопасность:
   * запись невозможна без --yes;
