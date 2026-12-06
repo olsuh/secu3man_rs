@@ -1,12 +1,12 @@
 use secu3man_bl::client::{Delay, Error};
 use secu3man_bl::codec::{
-    block_command, hex_decode, hex_encode, page_address, page_command, parse_hex_digit,
-    xor_checksum, FLASH_PAGE_SIZE,
+    block_command, hex_decode, hex_encode, page_address, page_command, page_command_for,
+    parse_hex_digit, xor_checksum, FLASH_PAGE_SIZE,
 };
 use secu3man_bl::mock::MockBootloader;
 use secu3man_bl::{
-    Bootloader, Config, EEPROM_BLOCK_SIZE, EEPROM_SIZE, FLASH_BOOTLOADER_FIRST_PAGE,
-    FLASH_TOTAL_SIZE,
+    Bootloader, Config, Platform, ATMEGA1284P, ATMEGA644, EEPROM_BLOCK_SIZE, EEPROM_SIZE,
+    FLASH_BOOTLOADER_FIRST_PAGE, FLASH_TOTAL_SIZE,
 };
 
 #[derive(Default)]
@@ -24,6 +24,17 @@ type TestBootloader = Bootloader<MockBootloader, RecordingDelay>;
 
 fn client(mock: MockBootloader) -> TestBootloader {
     Bootloader::new(mock, RecordingDelay::default(), Config::default())
+}
+
+fn client_for(platform: Platform, mock: MockBootloader) -> TestBootloader {
+    Bootloader::new(
+        mock,
+        RecordingDelay::default(),
+        Config {
+            platform,
+            ..Config::default()
+        },
+    )
 }
 
 fn pattern_page(seed: u8) -> [u8; FLASH_PAGE_SIZE] {
@@ -56,6 +67,83 @@ fn codec_encodes_page_and_block_addresses() {
 }
 
 #[test]
+fn codec_uses_two_digits_for_644_and_three_for_1284() {
+    assert_eq!(page_command_for(b'P', 0xff, 2), b"!PFF".to_vec());
+    assert_eq!(page_command_for(b'R', 0x1f7, 3), b"!R1F7".to_vec());
+    assert_eq!(
+        page_command_for(b'P', 0x1f7, ATMEGA1284P.page_address_digits),
+        *b"!P1F7"
+    );
+    assert_eq!(
+        page_command_for(b'P', 0xf7, ATMEGA644.page_address_digits),
+        *b"!PF7"
+    );
+}
+
+#[test]
+fn verify_platform_accepts_each_mcu_after_reading_magic() {
+    for platform in [ATMEGA644, ATMEGA1284P] {
+        let mut boot = client_for(platform, MockBootloader::for_platform(platform));
+        let id = boot.verify_platform(platform).unwrap();
+        assert_eq!(id.platform, platform);
+        assert_eq!(id.magic, platform.magic);
+        assert_eq!(boot.platform(), platform);
+    }
+}
+
+#[test]
+fn verify_platform_rejects_foreign_magic_without_writing() {
+    let mut mock = MockBootloader::for_platform(ATMEGA644);
+    let offset = mock.flash.len() - 4;
+    mock.flash[offset..].copy_from_slice(b"1284");
+    let mut boot = client_for(ATMEGA644, mock);
+
+    let error = boot.verify_platform(ATMEGA644).unwrap_err();
+
+    assert!(matches!(error, Error::PlatformMismatch { .. }));
+    let received = &boot.transport().received;
+    assert!(!received.contains(&b'P'));
+    assert!(!received.contains(&b'Z'));
+    assert!(!received.contains(&b'W'));
+}
+
+#[test]
+fn auto_detection_finds_both_mcus_read_only() {
+    for platform in [ATMEGA644, ATMEGA1284P] {
+        let mut boot = client_for(ATMEGA644, MockBootloader::for_platform(platform));
+        let id = boot.detect_platform().unwrap();
+        assert_eq!(id.platform, platform);
+        assert_eq!(boot.platform(), platform);
+    }
+}
+
+#[test]
+fn m644_uses_2048_byte_eeprom_and_64k_flash() {
+    let mut boot = client_for(ATMEGA644, MockBootloader::for_platform(ATMEGA644));
+
+    let image = boot.read_eeprom().unwrap();
+    assert_eq!(image.len(), 2048);
+    assert_eq!(boot.platform().flash_page_count(), 256);
+    assert_eq!(boot.platform().flash_bootloader_first_page(), 248);
+
+    let mut block = [0u8; EEPROM_BLOCK_SIZE];
+    block[0] = 0x64;
+    boot.write_eeprom_block(63, &block).unwrap();
+    assert_eq!(boot.read_eeprom().unwrap()[63 * EEPROM_BLOCK_SIZE], 0x64);
+    assert!(matches!(
+        boot.read_eeprom_block(64),
+        Err(Error::BlockOutOfRange(64))
+    ));
+    assert!(matches!(
+        boot.write_flash_page(248, &[0u8; FLASH_PAGE_SIZE]),
+        Err(Error::BootloaderProtected {
+            page: 248,
+            first: 248
+        })
+    ));
+}
+
+#[test]
 fn write_flash_page_sends_golden_sequence() {
     let page = FLASH_BOOTLOADER_FIRST_PAGE - 1;
     let data = pattern_page(0x30);
@@ -73,6 +161,19 @@ fn write_flash_page_sends_golden_sequence() {
         data
     );
     assert_eq!(boot.transport().flash.len(), FLASH_TOTAL_SIZE);
+}
+
+#[test]
+fn write_flash_page_644_sends_two_digit_command() {
+    let page = 0xf7;
+    let data = pattern_page(0x44);
+    let mut boot = client_for(ATMEGA644, MockBootloader::for_platform(ATMEGA644));
+    boot.write_flash_page(page, &data).unwrap();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"!PF7");
+    expected.extend_from_slice(&hex_encode(&data));
+    assert_eq!(boot.transport().received, expected);
 }
 
 #[test]
@@ -125,7 +226,13 @@ fn write_into_bootloader_is_refused_without_traffic() {
         .write_flash_page(FLASH_BOOTLOADER_FIRST_PAGE, &data)
         .unwrap_err();
 
-    assert!(matches!(error, Error::BootloaderProtected(_)));
+    assert!(matches!(
+        error,
+        Error::BootloaderProtected {
+            page: FLASH_BOOTLOADER_FIRST_PAGE,
+            first: FLASH_BOOTLOADER_FIRST_PAGE
+        }
+    ));
     assert!(boot.transport().received.is_empty());
 }
 

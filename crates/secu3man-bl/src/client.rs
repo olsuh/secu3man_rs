@@ -1,9 +1,8 @@
 //! Синхронный клиент протокола загрузчика SECU-3.
 
 use crate::codec::{
-    block_command, hex_decode_into, hex_encode, page_command, xor_checksum, ANSWER_PREFIX,
-    EEPROM_BLOCK_COUNT, EEPROM_BLOCK_SIZE, EEPROM_SIZE, FLASH_BOOTLOADER_FIRST_PAGE,
-    FLASH_PAGE_COUNT, FLASH_PAGE_SIZE, SIGNATURE_LEN,
+    block_command, hex_decode_into, hex_encode, page_command_for, xor_checksum, Platform,
+    ALL_PLATFORMS, ANSWER_PREFIX, ATMEGA1284P, EEPROM_BLOCK_SIZE, FLASH_PAGE_SIZE, SIGNATURE_LEN,
 };
 use core::fmt;
 
@@ -81,6 +80,8 @@ pub struct Config {
     pub eeprom_block_delay_ms: u32,
     /// Пауза после каждой пары HEX-символов в классическом режиме `!W`.
     pub eeprom_byte_delay_ms: u32,
+    /// Профиль микроконтроллера. Определяет размеры и длину адреса страницы.
+    pub platform: Platform,
 }
 
 impl Default for Config {
@@ -93,6 +94,8 @@ impl Default for Config {
             // 32 байта EEPROM пишутся примерно 109 мс; берём запас.
             eeprom_block_delay_ms: 140,
             eeprom_byte_delay_ms: 16,
+            // Историческое поведение библиотеки: SECU-3T (ATmega1284P).
+            platform: ATMEGA1284P,
         }
     }
 }
@@ -116,7 +119,12 @@ pub enum Error<E> {
     /// Номер страницы вне flash.
     PageOutOfRange(usize),
     /// Попытка записи в секцию загрузчика.
-    BootloaderProtected(usize),
+    BootloaderProtected {
+        /// Номер страницы.
+        page: usize,
+        /// Первая страница загрузчика.
+        first: usize,
+    },
     /// Номер блока EEPROM вне диапазона.
     BlockOutOfRange(usize),
     /// Неверный размер данных.
@@ -126,6 +134,17 @@ pub enum Error<E> {
         /// Ожидаемый размер или правило.
         expected: &'static str,
     },
+    /// В конце flash не тот magic, который ожидает выбранная платформа.
+    PlatformMismatch {
+        /// Ожидаемые четыре байта.
+        expected: [u8; 4],
+        /// Прочитанные четыре байта.
+        actual: [u8; 4],
+    },
+    /// Устройство ответило, но это не строка `SECU-3 BLDR`.
+    NotBootloader,
+    /// Ни один известный профиль не подтвердился по magic в конце flash.
+    PlatformUnknown,
 }
 
 impl<E: fmt::Display> fmt::Display for Error<E> {
@@ -143,14 +162,28 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
                 )
             }
             Self::PageOutOfRange(page) => write!(f, "страница {page} вне flash"),
-            Self::BootloaderProtected(page) => write!(
-                f,
-                "страница {page} принадлежит загрузчику (>= {FLASH_BOOTLOADER_FIRST_PAGE})"
-            ),
+            Self::BootloaderProtected { page, first } => {
+                write!(f, "страница {page} принадлежит загрузчику (>= {first})")
+            }
             Self::BlockOutOfRange(block) => write!(f, "блок EEPROM {block} вне диапазона"),
             Self::InvalidLength { actual, expected } => {
                 write!(f, "неверный размер данных: {actual} ({expected})")
             }
+            Self::PlatformMismatch { expected, actual } => write!(
+                f,
+                "платформа не совпала: в конце flash {:?}, ожидалось {:?}",
+                String::from_utf8_lossy(actual),
+                String::from_utf8_lossy(expected)
+            ),
+            Self::NotBootloader => write!(
+                f,
+                "устройство не ответило строкой SECU-3 BLDR (это не загрузчик?)"
+            ),
+            Self::PlatformUnknown => write!(
+                f,
+                "не удалось определить платформу по magic в конце flash; \
+                 укажите --mcu 644 или --mcu 1284"
+            ),
         }
     }
 }
@@ -158,6 +191,29 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 impl<E: fmt::Display + fmt::Debug> std::error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         None
+    }
+}
+
+/// Результат безопасной идентификации загрузчика.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identification {
+    /// Ответ `!I` (24 байта).
+    pub signature: [u8; SIGNATURE_LEN],
+    /// Подтверждённый профиль микроконтроллера.
+    pub platform: Platform,
+    /// Четыре байта из конца flash, совпавшие с профилем.
+    pub magic: [u8; 4],
+}
+
+impl Identification {
+    /// Строка версии без завершающих нулей.
+    pub fn signature_text(&self) -> &str {
+        let end = self
+            .signature
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(self.signature.len());
+        core::str::from_utf8(&self.signature[..end]).unwrap_or("")
     }
 }
 
@@ -214,6 +270,16 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         self.config
     }
 
+    /// Профиль платформы, с которым работает клиент.
+    pub fn platform(&self) -> Platform {
+        self.config.platform
+    }
+
+    /// Меняет профиль платформы.
+    pub fn set_platform(&mut self, platform: Platform) {
+        self.config.platform = platform;
+    }
+
     /// Доступ к транспорту (для диагностики и тестов).
     pub fn transport(&self) -> &T {
         &self.transport
@@ -262,19 +328,124 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         })
     }
 
+    /// Безопасно проверяет, что устройство — загрузчик SECU-3 нужной платформы.
+    ///
+    /// Выполняет только чтение: `!I` и последнюю страницу flash. Если magic в
+    /// конце flash не совпадает с профилем, возвращает
+    /// [`Error::PlatformMismatch`] и ничего не пишет.
+    pub fn verify_platform(
+        &mut self,
+        platform: Platform,
+    ) -> Result<Identification, Error<T::Error>> {
+        let signature = self.read_signature()?;
+        if !signature.starts_with(b"SECU-3 BLDR") {
+            return Err(Error::NotBootloader);
+        }
+
+        let page = platform.last_flash_page();
+        let data = self.read_flash_page_with(platform, page)?;
+        let magic = platform
+            .magic_from_last_page(&data)
+            .ok_or(Error::PlatformMismatch {
+                expected: platform.magic,
+                actual: [0; 4],
+            })?;
+        if magic != platform.magic {
+            return Err(Error::PlatformMismatch {
+                expected: platform.magic,
+                actual: magic,
+            });
+        }
+
+        self.config.platform = platform;
+        Ok(Identification {
+            signature,
+            platform,
+            magic,
+        })
+    }
+
+    /// Определяет платформу по magic в конце flash, только читая устройство.
+    ///
+    /// Сначала проверяется ATmega1284P (последняя страница `1FF`), затем
+    /// ATmega644 (последняя страница `FF`). Обе операции — `!R`, ни одна не
+    /// меняет flash и EEPROM. Если magic не совпал ни с одним профилем,
+    /// возвращает [`Error::PlatformUnknown`].
+    pub fn detect_platform(&mut self) -> Result<Identification, Error<T::Error>> {
+        let signature = self.read_signature()?;
+        if !signature.starts_with(b"SECU-3 BLDR") {
+            return Err(Error::NotBootloader);
+        }
+
+        // Для ATmega644 команда из трёх цифр читает страницу по первым двум,
+        // а третья цифра остаётся во входном буфере и отбрасывается до
+        // следующего `!`. Это безопасно: выполняется только чтение.
+        for platform in ALL_PLATFORMS.into_iter().rev() {
+            let page = platform.last_flash_page();
+            let data = match self.read_flash_page_with(platform, page) {
+                Ok(data) => data,
+                Err(_) => {
+                    let _ = self.transport.discard_input();
+                    continue;
+                }
+            };
+            let magic = match platform.magic_from_last_page(&data) {
+                Some(magic) => magic,
+                None => continue,
+            };
+            if magic == platform.magic {
+                self.config.platform = platform;
+                return Ok(Identification {
+                    signature,
+                    platform,
+                    magic,
+                });
+            }
+            let _ = self.transport.discard_input();
+        }
+
+        Err(Error::PlatformUnknown)
+    }
+
+    /// Читает страницу flash с явным профилем, без повторов.
+    ///
+    /// Нужен для проверки платформы: при неверной длине адреса номер страницы
+    /// может быть разобран иначе, и повтор только запутал бы поток команд.
+    fn read_flash_page_with(
+        &mut self,
+        platform: Platform,
+        page: usize,
+    ) -> Result<[u8; FLASH_PAGE_SIZE], Error<T::Error>> {
+        if page >= platform.flash_page_count() {
+            return Err(Error::PageOutOfRange(page));
+        }
+
+        let command = page_command_for(b'R', page, platform.page_address_digits);
+        self.transport
+            .write_all(&command)
+            .map_err(Error::Transport)?;
+        self.transport.flush().map_err(Error::Transport)?;
+        read_answer(&mut self.transport)?;
+
+        let mut data = [0u8; FLASH_PAGE_SIZE];
+        read_hex_data(&mut self.transport, &mut data)?;
+        read_checksum(&mut self.transport, &data)?;
+        Ok(data)
+    }
+
     /// Читает страницу flash.
     pub fn read_flash_page(
         &mut self,
         page: usize,
     ) -> Result<[u8; FLASH_PAGE_SIZE], Error<T::Error>> {
-        if page >= FLASH_PAGE_COUNT {
+        let platform = self.config.platform;
+        if page >= platform.flash_page_count() {
             return Err(Error::PageOutOfRange(page));
         }
 
-        self.with_retries(|transport, _delay, _config| {
-            transport
-                .write_all(&page_command(b'R', page))
-                .map_err(Error::Transport)?;
+        self.with_retries(|transport, _delay, config| {
+            let command = page_command_for(b'R', page, config.platform.page_address_digits);
+            transport.write_all(&command).map_err(Error::Transport)?;
             transport.flush().map_err(Error::Transport)?;
             read_answer(transport)?;
 
@@ -291,10 +462,11 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         start_page: usize,
         count: usize,
     ) -> Result<Vec<u8>, Error<T::Error>> {
+        let page_count = self.config.platform.flash_page_count();
         let end = start_page
             .checked_add(count)
             .ok_or(Error::PageOutOfRange(start_page))?;
-        if end > FLASH_PAGE_COUNT {
+        if end > page_count {
             return Err(Error::PageOutOfRange(end - 1));
         }
 
@@ -313,17 +485,20 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         page: usize,
         data: &[u8; FLASH_PAGE_SIZE],
     ) -> Result<(), Error<T::Error>> {
-        if page >= FLASH_PAGE_COUNT {
+        let platform = self.config.platform;
+        if page >= platform.flash_page_count() {
             return Err(Error::PageOutOfRange(page));
         }
-        if page >= FLASH_BOOTLOADER_FIRST_PAGE {
-            return Err(Error::BootloaderProtected(page));
+        if page >= platform.flash_bootloader_first_page() {
+            return Err(Error::BootloaderProtected {
+                page,
+                first: platform.flash_bootloader_first_page(),
+            });
         }
 
         self.with_retries(|transport, delay, config| {
-            transport
-                .write_all(&page_command(b'P', page))
-                .map_err(Error::Transport)?;
+            let command = page_command_for(b'P', page, config.platform.page_address_digits);
+            transport.write_all(&command).map_err(Error::Transport)?;
             transport.flush().map_err(Error::Transport)?;
             delay.delay_ms(config.flash_erase_delay_ms);
 
@@ -342,7 +517,7 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         &mut self,
         block: usize,
     ) -> Result<[u8; EEPROM_BLOCK_SIZE], Error<T::Error>> {
-        if block >= EEPROM_BLOCK_COUNT {
+        if block >= self.config.platform.eeprom_block_count() {
             return Err(Error::BlockOutOfRange(block));
         }
 
@@ -362,8 +537,9 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
 
     /// Читает весь EEPROM блоками.
     pub fn read_eeprom(&mut self) -> Result<Vec<u8>, Error<T::Error>> {
-        let mut out = Vec::with_capacity(EEPROM_SIZE);
-        for block in 0..EEPROM_BLOCK_COUNT {
+        let block_count = self.config.platform.eeprom_block_count();
+        let mut out = Vec::with_capacity(self.config.platform.eeprom_size);
+        for block in 0..block_count {
             out.extend_from_slice(&self.read_eeprom_block(block)?);
         }
         Ok(out)
@@ -375,7 +551,7 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         block: usize,
         data: &[u8; EEPROM_BLOCK_SIZE],
     ) -> Result<(), Error<T::Error>> {
-        if block >= EEPROM_BLOCK_COUNT {
+        if block >= self.config.platform.eeprom_block_count() {
             return Err(Error::BlockOutOfRange(block));
         }
 
@@ -396,12 +572,12 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
 
     /// Записывает EEPROM блоками по 32 байта.
     ///
-    /// Длина должна быть кратна 32 и не превышать 4096 байт.
+    /// Длина должна быть кратна 32 и не превышать размер EEPROM платформы.
     pub fn write_eeprom(&mut self, data: &[u8]) -> Result<(), Error<T::Error>> {
-        if data.len() > EEPROM_SIZE || data.len() % EEPROM_BLOCK_SIZE != 0 {
+        if data.len() > self.config.platform.eeprom_size || data.len() % EEPROM_BLOCK_SIZE != 0 {
             return Err(Error::InvalidLength {
                 actual: data.len(),
-                expected: "кратно 32 и не больше 4096",
+                expected: "кратно 32 и не больше размера EEPROM платформы",
             });
         }
 
@@ -413,14 +589,15 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
         Ok(())
     }
 
-    /// Читает весь EEPROM классической командой `!J` (8192 HEX-символа).
+    /// Читает весь EEPROM классической командой `!J`.
     pub fn read_eeprom_classic(&mut self) -> Result<Vec<u8>, Error<T::Error>> {
+        let size = self.config.platform.eeprom_size;
         self.with_retries(|transport, _delay, _config| {
             transport.write_all(b"!J").map_err(Error::Transport)?;
             transport.flush().map_err(Error::Transport)?;
             read_answer(transport)?;
 
-            let mut data = vec![0u8; EEPROM_SIZE];
+            let mut data = vec![0u8; size];
             read_hex_data(transport, &mut data)?;
             read_checksum(transport, &data)?;
             Ok(data)
@@ -432,10 +609,10 @@ impl<T: Transport, D: Delay> Bootloader<T, D> {
     /// Медленно: загрузчик пишет каждый байт примерно 3,4 мс, поэтому клиент
     /// выдерживает паузу после каждой пары HEX-символов.
     pub fn write_eeprom_classic(&mut self, data: &[u8]) -> Result<(), Error<T::Error>> {
-        if data.len() != EEPROM_SIZE {
+        if data.len() != self.config.platform.eeprom_size {
             return Err(Error::InvalidLength {
                 actual: data.len(),
-                expected: "ровно 4096",
+                expected: "ровно размер EEPROM платформы",
             });
         }
 

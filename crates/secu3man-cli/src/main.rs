@@ -13,8 +13,7 @@ use secu3man_bl::params::{
     TownV49Parameters, TOWN_V49_RECORD_OFFSET, TOWN_V49_RECORD_SIZE,
 };
 use secu3man_bl::{
-    EEPROM_SIZE, FLASH_APP_SIZE, FLASH_BOOTLOADER_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE,
-    FLASH_TOTAL_SIZE,
+    Identification, Platform, ATMEGA1284P, ATMEGA644, EEPROM_BLOCK_SIZE, FLASH_PAGE_SIZE,
 };
 use std::env;
 use std::error::Error;
@@ -28,12 +27,13 @@ use transport::{SerialTransport, StdioTransport};
 type DynTransport = Box<dyn Transport<Error = io::Error>>;
 type Client = Bootloader<DynTransport, StdDelay>;
 
-#[derive(Default)]
 struct Options {
     port: Option<String>,
     baud: u32,
     stdio: bool,
     mock: bool,
+    platform: Platform,
+    auto_detect: bool,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
     backup: Option<PathBuf>,
@@ -45,6 +45,31 @@ struct Options {
     verify: bool,
     dry_run: bool,
     help: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            port: None,
+            baud: 9_600,
+            stdio: false,
+            mock: false,
+            // По умолчанию — SECU-3 Lite: ATmega644, 2 КиБ EEPROM.
+            platform: ATMEGA644,
+            auto_detect: false,
+            input: None,
+            output: None,
+            backup: None,
+            start_page: 0,
+            count: None,
+            yes: false,
+            pad: false,
+            classic: false,
+            verify: true,
+            dry_run: false,
+            help: false,
+        }
+    }
 }
 
 fn main() {
@@ -75,18 +100,62 @@ fn run() -> Result<(), Box<dyn Error>> {
         return command_check_params(&options);
     }
 
+    // Автоопределение выполняет только чтение. Ошибка в нём не должна
+    // приводить к записи по чужому профилю, поэтому для записи и выхода из
+    // загрузчика требуется явный --mcu.
+    if options.auto_detect
+        && matches!(
+            command.as_str(),
+            "write-flash" | "write-eeprom" | "write-params" | "exit"
+        )
+    {
+        return Err("--mcu auto разрешён только для чтения; \
+                    для записи или выхода укажите --mcu 644 или --mcu 1284"
+            .into());
+    }
+
     let transport = open_transport(&options)?;
-    let mut client = Bootloader::new(transport, StdDelay, Config::default());
+    let mut client = Bootloader::new(
+        transport,
+        StdDelay,
+        Config {
+            platform: options.platform,
+            ..Config::default()
+        },
+    );
+
+    // Сбрасываем возможный пакет ручного старта загрузчика (`@u...`).
+    let _ = client.transport_mut().discard_input();
 
     match command.as_str() {
         "info" => command_info(&mut client),
-        "read-flash" => command_read_flash(&mut client, &options),
-        "write-flash" => command_write_flash(&mut client, &options),
-        "read-eeprom" => command_read_eeprom(&mut client, &options),
-        "write-eeprom" => command_write_eeprom(&mut client, &options),
-        "read-params" | "params" => command_read_params(&mut client, &options),
-        "write-params" => command_write_params(&mut client, &options),
+        "identify" => command_identify(&mut client, &options),
+        "read-flash" => {
+            verify_device(&mut client, &options)?;
+            command_read_flash(&mut client, &options)
+        }
+        "write-flash" => {
+            verify_device(&mut client, &options)?;
+            command_write_flash(&mut client, &options)
+        }
+        "read-eeprom" => {
+            verify_device(&mut client, &options)?;
+            command_read_eeprom(&mut client, &options)
+        }
+        "write-eeprom" => {
+            verify_device(&mut client, &options)?;
+            command_write_eeprom(&mut client, &options)
+        }
+        "read-params" | "params" => {
+            verify_device(&mut client, &options)?;
+            command_read_params(&mut client, &options)
+        }
+        "write-params" => {
+            verify_device(&mut client, &options)?;
+            command_write_params(&mut client, &options)
+        }
         "exit" => {
+            verify_device(&mut client, &options)?;
             client.exit()?;
             eprintln!("загрузчик вышел, плата перезапускается");
             Ok(())
@@ -96,11 +165,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
-    let mut options = Options {
-        baud: 115_200,
-        verify: true,
-        ..Default::default()
-    };
+    let mut options = Options::default();
     let mut args = args.into_iter();
 
     while let Some(argument) = args.next() {
@@ -112,6 +177,15 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn 
         match argument.as_str() {
             "--port" => options.port = Some(value("--port")?),
             "--baud" => options.baud = value("--baud")?.parse()?,
+            "--mcu" | "--platform" => {
+                let name = value("--mcu")?;
+                if name.eq_ignore_ascii_case("auto") {
+                    options.auto_detect = true;
+                } else {
+                    options.platform = parse_platform(&name)?;
+                    options.auto_detect = false;
+                }
+            }
             "--stdio" => options.stdio = true,
             "--mock" => options.mock = true,
             "--input" | "-i" => options.input = Some(PathBuf::from(value("--input")?)),
@@ -133,13 +207,75 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn 
     Ok(options)
 }
 
+fn parse_platform(value: &str) -> Result<Platform, Box<dyn Error>> {
+    match value.to_ascii_lowercase().as_str() {
+        "644" | "m644" | "atmega644" | "lite" | "secu3l" => Ok(ATMEGA644),
+        "1284" | "m1284" | "atmega1284" | "atmega1284p" | "secu3t" => Ok(ATMEGA1284P),
+        other => Err(format!(
+            "неизвестный МК: {other}; поддерживаются 644 (SECU-3 Lite) и 1284 (SECU-3T)"
+        )
+        .into()),
+    }
+}
+
 fn open_transport(options: &Options) -> Result<DynTransport, Box<dyn Error>> {
     match (options.port.as_deref(), options.stdio, options.mock) {
         (Some(port), false, false) => Ok(Box::new(SerialTransport::open(port, options.baud)?)),
         (None, true, false) => Ok(Box::new(StdioTransport::new())),
-        (None, false, true) => Ok(Box::new(MockBootloader::new())),
+        (None, false, true) => Ok(Box::new(MockBootloader::for_platform(options.platform))),
         _ => Err("выберите ровно один транспорт: --port COMx, --stdio или --mock".into()),
     }
+}
+
+/// Проверяет загрузчик и платформу только чтением, прежде чем что-то делать.
+fn identify_device(
+    client: &mut Client,
+    options: &Options,
+) -> Result<Identification, Box<dyn Error>> {
+    if options.auto_detect {
+        Ok(client.detect_platform()?)
+    } else {
+        Ok(client.verify_platform(options.platform)?)
+    }
+}
+
+fn verify_device(client: &mut Client, options: &Options) -> Result<Identification, Box<dyn Error>> {
+    let id = identify_device(client, options)?;
+    eprintln!(
+        "проверка: {}; {}; flash {} КиБ, EEPROM {} байт",
+        id.signature_text(),
+        id.platform.name,
+        id.platform.flash_total_size / 1024,
+        id.platform.eeprom_size
+    );
+    Ok(id)
+}
+
+fn command_identify(client: &mut Client, options: &Options) -> Result<(), Box<dyn Error>> {
+    let id = identify_device(client, options)?;
+    println!("версия загрузчика: {}", id.signature_text());
+    println!("платформа: {}", id.platform.name);
+    println!(
+        "magic в конце flash: {}",
+        String::from_utf8_lossy(&id.magic)
+    );
+    println!(
+        "flash: {} байт, страниц по {}, приложение {} байт",
+        id.platform.flash_total_size,
+        id.platform.flash_page_size,
+        id.platform.flash_app_size()
+    );
+    println!(
+        "EEPROM: {} байт, блоков по {}",
+        id.platform.eeprom_size, EEPROM_BLOCK_SIZE
+    );
+    println!(
+        "загрузчик занимает страницы {}..{}; запись в них запрещена",
+        id.platform.flash_bootloader_first_page(),
+        id.platform.flash_page_count() - 1
+    );
+    println!("это была только проверка чтением; в устройство ничего не записано.");
+    Ok(())
 }
 
 fn command_info(client: &mut Client) -> Result<(), Box<dyn Error>> {
@@ -150,9 +286,11 @@ fn command_info(client: &mut Client) -> Result<(), Box<dyn Error>> {
 }
 
 fn command_read_flash(client: &mut Client, options: &Options) -> Result<(), Box<dyn Error>> {
+    let platform = client.platform();
+    let page_count = platform.flash_page_count();
     let count = options
         .count
-        .unwrap_or_else(|| FLASH_PAGE_COUNT.saturating_sub(options.start_page));
+        .unwrap_or_else(|| page_count.saturating_sub(options.start_page));
     if count == 0 {
         return Err("--count должен быть больше нуля".into());
     }
@@ -160,18 +298,19 @@ fn command_read_flash(client: &mut Client, options: &Options) -> Result<(), Box<
         .start_page
         .checked_add(count)
         .ok_or("диапазон страниц переполнен")?;
-    if end > FLASH_PAGE_COUNT {
+    if end > page_count {
         return Err(format!("страницы {}..{end} вне flash", options.start_page).into());
     }
 
+    let page_size = platform.flash_page_size;
     eprintln!(
         "чтение flash: страницы {}..{}, {} байт",
         options.start_page,
         end,
-        count * FLASH_PAGE_SIZE
+        count * page_size
     );
 
-    let mut image = Vec::with_capacity(count * FLASH_PAGE_SIZE);
+    let mut image = Vec::with_capacity(count * page_size);
     for page in options.start_page..end {
         image.extend_from_slice(&client.read_flash_page(page)?);
         if (page + 1) % 32 == 0 {
@@ -197,22 +336,48 @@ fn command_write_flash(client: &mut Client, options: &Options) -> Result<(), Box
         .input
         .as_ref()
         .ok_or("для write-flash нужен --input")?;
-    let image = fs::read(path)?;
+    let mut image = fs::read(path)?;
     if image.is_empty() {
         return Err("образ прошивки пуст".into());
     }
-    if image.len() > FLASH_APP_SIZE {
+
+    let platform = client.platform();
+    let app_size = platform.flash_app_size();
+    let total_size = platform.flash_total_size;
+    let page_size = platform.flash_page_size;
+
+    if image.len() == total_size {
+        let magic = &image[total_size - 4..];
+        if magic != platform.magic {
+            return Err(format!(
+                "образ собран для другой платформы: в конце flash {:?}, ожидалось {:?}",
+                String::from_utf8_lossy(magic),
+                String::from_utf8_lossy(&platform.magic)
+            )
+            .into());
+        }
+        image.truncate(app_size);
+        eprintln!(
+            "полный образ {total_size} байт: секция загрузчика отброшена, \
+             пишется {app_size} байт приложения"
+        );
+    } else if image.len() > app_size {
         return Err(format!(
-            "образ {} байт не помещается в секцию приложения {} байт; \
-             последние {FLASH_BOOTLOADER_SIZE} байт flash принадлежат загрузчику",
-            image.len(),
-            FLASH_APP_SIZE
+            "размер образа {} байт: ожидается полный образ {total_size} байт \
+             или не больше {app_size} байт секции приложения",
+            image.len()
         )
         .into());
+    } else {
+        eprintln!(
+            "внимание: образ {} байт не содержит секцию загрузчика; \
+             платформа подтверждена только по самому устройству",
+            image.len()
+        );
     }
 
-    let partial_tail = image.len() % FLASH_PAGE_SIZE;
-    let page_count = image.len().div_ceil(FLASH_PAGE_SIZE);
+    let partial_tail = image.len() % page_size;
+    let page_count = image.len().div_ceil(page_size);
     eprintln!(
         "запись flash: {} байт, {page_count} страниц{}",
         image.len(),
@@ -228,8 +393,8 @@ fn command_write_flash(client: &mut Client, options: &Options) -> Result<(), Box
     };
 
     for page in 0..page_count {
-        let start = page * FLASH_PAGE_SIZE;
-        let end = start + FLASH_PAGE_SIZE;
+        let start = page * page_size;
+        let end = start + page_size;
         let mut data = [0xffu8; FLASH_PAGE_SIZE];
         let chunk = &image[start..end.min(image.len())];
         data[..chunk.len()].copy_from_slice(chunk);
@@ -260,8 +425,10 @@ fn command_write_flash(client: &mut Client, options: &Options) -> Result<(), Box
 
     if options.dry_run {
         eprintln!("dry-run: ничего не записано");
-    } else {
+    } else if options.verify {
         eprintln!("прошивка записана и проверена");
+    } else {
+        eprintln!("прошивка записана без проверки чтением (--no-verify)");
     }
     Ok(())
 }
@@ -272,7 +439,14 @@ fn command_read_eeprom(client: &mut Client, options: &Options) -> Result<(), Box
     } else {
         client.read_eeprom()?
     };
-    debug_assert_eq!(image.len(), EEPROM_SIZE);
+    let expected = client.platform().eeprom_size;
+    if image.len() != expected {
+        return Err(format!(
+            "прочитано {} байт EEPROM, а профиль ожидает {expected}",
+            image.len()
+        )
+        .into());
+    }
 
     let path = options
         .output
@@ -490,13 +664,14 @@ fn command_write_eeprom(client: &mut Client, options: &Options) -> Result<(), Bo
         .as_ref()
         .ok_or("для write-eeprom нужен --input")?;
     let mut image = fs::read(path)?;
-    if image.len() != EEPROM_SIZE {
-        if options.pad && image.len() < EEPROM_SIZE {
-            eprintln!("дополняю образ EEPROM до {EEPROM_SIZE} байт значением 0xFF");
-            image.resize(EEPROM_SIZE, 0xff);
+    let eeprom_size = client.platform().eeprom_size;
+    if image.len() != eeprom_size {
+        if options.pad && image.len() < eeprom_size {
+            eprintln!("дополняю образ EEPROM до {eeprom_size} байт значением 0xFF");
+            image.resize(eeprom_size, 0xff);
         } else {
             return Err(format!(
-                "размер EEPROM-образа {} байт, ожидалось {EEPROM_SIZE}; \
+                "размер EEPROM-образа {} байт, ожидалось {eeprom_size}; \
                  для дополнения укажите --pad",
                 image.len()
             )
@@ -524,36 +699,45 @@ fn command_write_eeprom(client: &mut Client, options: &Options) -> Result<(), Bo
         if readback != image {
             return Err("проверка EEPROM не сошлась".into());
         }
+        eprintln!("EEPROM записан и проверен");
+    } else {
+        eprintln!("EEPROM записан без проверки чтением (--no-verify)");
     }
-    eprintln!("EEPROM записан и проверен");
     Ok(())
 }
 
 fn print_help() {
     println!(
         "\
-secu3man_rs — загрузчик SECU-3 (ATmega1284P, протокол seculdr.asm v2.2)
+secu3man_rs — загрузчик SECU-3 (протокол seculdr.asm v2.2)
 
 Использование:
-  secu3man_rs <команда> --port COMx [--baud 115200] [параметры]
+  secu3man_rs <команда> --port COMx [--baud 9600] [--mcu 644|1284|auto]
   secu3man_rs <команда> --stdio
   secu3man_rs <команда> --mock
 
 Транспорт (ровно один):
   --port COMx     COM-порт Windows
-  --baud N        скорость, по умолчанию 115200
+  --baud N        скорость, по умолчанию 9600 (как у seculdr.asm v2.2)
   --stdio         stdin/stdout (если порт открывает внешний мост)
   --mock          встроенный эмулятор загрузчика
 
+Платформа:
+  --mcu 644       ATmega644, SECU-3 Lite: 64 КиБ flash, 2 КиБ EEPROM
+  --mcu 1284      ATmega1284P, SECU-3T: 128 КиБ flash, 4 КиБ EEPROM
+  --mcu auto      определить только чтением по magic в конце flash
+                  (только для чтения; по умолчанию 644, для Lite можно не указывать)
+
 Команды:
-  info                          прочитать строку версии (!I)
-  read-flash  -o FILE           прочитать flash (по умолчанию все 128 КиБ)
+  info                          прочитать строку версии (!I), без проверки МК
+  identify                      проверить загрузчик и платформу только чтением
+  read-flash  -o FILE           прочитать flash (по умолчанию все страницы МК)
               [--start-page N] [--count N]
   write-flash -i FILE --yes     записать прошивку, не заходя в секцию загрузчика
               [--dry-run] [--no-verify]
-  read-eeprom -o FILE           прочитать EEPROM 4 КиБ
+  read-eeprom -o FILE           прочитать EEPROM (2 или 4 КиБ по профилю)
               [--classic]       классический режим !J вместо блоков !Y
-  write-eeprom -i FILE --yes    записать EEPROM 4 КиБ
+  write-eeprom -i FILE --yes    записать EEPROM целиком
               [--classic] [--pad] [--dry-run] [--no-verify]
   read-params                   прочитать EEPROM и разобрать запись TOWN_V49
               [-o FILE]         сохранить 578-байтовую запись
@@ -570,12 +754,14 @@ read-params и check-params только читают. write-params меняет
 
 Безопасность:
   * запись невозможна без --yes;
-  * write-flash отказывается писать последние {FLASH_BOOTLOADER_SIZE} байт flash;
+  * перед любой операцией, кроме info, проверяется magic платформы;
+  * write-flash отказывается писать последние 2048 байт flash (загрузчик);
   * после каждой записанной страницы выполняется чтение обратно;
   * образ короче страницы дополняется сохранением уже лежащих за ним байт;
   * write-params требует --backup и проверяет CRC до и после записи.
 
-Размеры: flash {FLASH_TOTAL_SIZE} байт, приложение {FLASH_APP_SIZE} байт,
-страница {FLASH_PAGE_SIZE} байт, EEPROM {EEPROM_SIZE} байт."
+Размеры:
+  644  (Lite): flash 65536, приложение 63488, страница 256, EEPROM 2048
+  1284 (T):    flash 131072, приложение 129024, страница 256, EEPROM 4096"
     );
 }

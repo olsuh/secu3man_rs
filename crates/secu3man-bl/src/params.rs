@@ -360,26 +360,40 @@ pub struct RecordWritePlan {
 }
 
 /// Строит план записи записи `TOWN_V49` поверх текущего образа EEPROM.
+///
+/// Достаточно любого EEPROM, в который помещается запись: и 2 КиБ
+/// (ATmega644 / SECU-3 Lite), и 4 КиБ (ATmega1284P / SECU-3T). Образ должен
+/// содержать последний блок CRC целиком (минимум 608 байт). Хвост EEPROM за
+/// записью сохраняется как есть.
 pub fn plan_record_write(current: &[u8], record: &[u8]) -> Result<RecordWritePlan, ParameterError> {
-    let current = current
-        .get(..crate::codec::EEPROM_SIZE)
-        .ok_or(ParameterError::TooShort {
+    if current.len() < TOWN_V49_EEPROM_MIN {
+        return Err(ParameterError::TooShort {
             len: current.len(),
-            need: crate::codec::EEPROM_SIZE,
-        })?;
+            need: TOWN_V49_EEPROM_MIN,
+        });
+    }
     if record.len() != TOWN_V49_RECORD_SIZE {
         return Err(ParameterError::InvalidInputLength { len: record.len() });
     }
     validate_record(record)?;
 
-    let mut image = current.to_vec();
-    image[TOWN_V49_RECORD_OFFSET..TOWN_V49_EEPROM_MIN].copy_from_slice(record);
-
     let block_size = crate::codec::EEPROM_BLOCK_SIZE;
     let first_block = TOWN_V49_RECORD_OFFSET / block_size;
     let last_block = (TOWN_V49_EEPROM_MIN - 1) / block_size;
-    let mut blocks = Vec::new();
+    // CRC попадает в последний блок. Чтобы сохранить байты этого блока за
+    // записью, образ EEPROM должен содержать блок целиком.
+    let needed = (last_block + 1) * block_size;
+    if current.len() < needed {
+        return Err(ParameterError::TooShort {
+            len: current.len(),
+            need: needed,
+        });
+    }
 
+    let mut image = current.to_vec();
+    image[TOWN_V49_RECORD_OFFSET..TOWN_V49_EEPROM_MIN].copy_from_slice(record);
+
+    let mut blocks = Vec::new();
     for block in first_block..=last_block {
         let start = block * block_size;
         let end = start + block_size;

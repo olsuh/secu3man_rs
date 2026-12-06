@@ -2,10 +2,11 @@
 //!
 //! Эмулятор разбирает поток команд побайтово, поэтому клиент может отправлять
 //! команду и данные отдельными вызовами `write_all`, как на реальном порту.
+//! Профиль платформы задаёт размеры flash/EEPROM и длину адреса страницы.
 
 use crate::client::Transport;
 use crate::codec::{
-    hex_decode_into, hex_encode, EEPROM_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE, FLASH_TOTAL_SIZE,
+    hex_decode_into, hex_encode, Platform, ATMEGA1284P, EEPROM_BLOCK_SIZE, FLASH_PAGE_SIZE,
     SIGNATURE_LEN,
 };
 use std::collections::VecDeque;
@@ -16,6 +17,8 @@ pub const MOCK_SIGNATURE: &[u8; SIGNATURE_LEN] = b"SECU-3 BLDR v2.2.[08.26]";
 
 /// Эмулятор загрузчика.
 pub struct MockBootloader {
+    /// Профиль эмулируемого микроконтроллера.
+    pub platform: Platform,
     /// Содержимое flash.
     pub flash: Vec<u8>,
     /// Содержимое EEPROM.
@@ -35,11 +38,20 @@ impl Default for MockBootloader {
 }
 
 impl MockBootloader {
-    /// Создаёт эмулятор с flash и EEPROM, заполненными `0xFF`.
+    /// Создаёт эмулятор ATmega1284P с flash и EEPROM, заполненными `0xFF`.
     pub fn new() -> Self {
+        Self::for_platform(ATMEGA1284P)
+    }
+
+    /// Создаёт эмулятор указанной платформы.
+    pub fn for_platform(platform: Platform) -> Self {
+        let mut flash = vec![0xffu8; platform.flash_total_size];
+        let offset = platform.flash_total_size - platform.magic.len();
+        flash[offset..].copy_from_slice(&platform.magic);
         Self {
-            flash: vec![0xff; FLASH_TOTAL_SIZE],
-            eeprom: vec![0xff; EEPROM_SIZE],
+            platform,
+            flash,
+            eeprom: vec![0xff; platform.eeprom_size],
             received: Vec::new(),
             corrupt_next_checksum: false,
             responses: VecDeque::new(),
@@ -47,17 +59,31 @@ impl MockBootloader {
         }
     }
 
-    /// Загружает образ flash (не больше 128 КиБ, дополняется `0xFF`).
+    /// Загружает образ flash для ATmega1284P (дополняется `0xFF`).
     pub fn with_flash(image: &[u8]) -> Self {
-        let mut mock = Self::new();
+        Self::with_flash_for_platform(ATMEGA1284P, image)
+    }
+
+    /// Загружает образ flash для указанной платформы.
+    pub fn with_flash_for_platform(platform: Platform, image: &[u8]) -> Self {
+        let mut mock = Self::for_platform(platform);
         let count = image.len().min(mock.flash.len());
         mock.flash[..count].copy_from_slice(&image[..count]);
+        // Magic в конце flash всегда соответствует профилю, иначе проверка
+        // платформы не сможет пройти.
+        let offset = mock.flash.len() - platform.magic.len();
+        mock.flash[offset..].copy_from_slice(&platform.magic);
         mock
     }
 
-    /// Загружает образ EEPROM (не больше 4 КиБ, дополняется `0xFF`).
+    /// Загружает образ EEPROM для ATmega1284P (дополняется `0xFF`).
     pub fn with_eeprom(image: &[u8]) -> Self {
-        let mut mock = Self::new();
+        Self::with_eeprom_for_platform(ATMEGA1284P, image)
+    }
+
+    /// Загружает образ EEPROM для указанной платформы.
+    pub fn with_eeprom_for_platform(platform: Platform, image: &[u8]) -> Self {
+        let mut mock = Self::for_platform(platform);
         let count = image.len().min(mock.eeprom.len());
         mock.eeprom[..count].copy_from_slice(&image[..count]);
         mock
@@ -101,6 +127,7 @@ impl MockBootloader {
                 continue;
             }
 
+            let digits = self.platform.page_address_digits;
             match self.pending[1] {
                 b'I' => {
                     if self.pending.len() < 2 {
@@ -116,13 +143,14 @@ impl MockBootloader {
                     self.respond(b"<@");
                 }
                 b'R' => {
-                    if self.pending.len() < 5 {
+                    let command_len = 2 + digits;
+                    if self.pending.len() < command_len {
                         return;
                     }
-                    let page = decode_page(&self.pending[2..5]);
-                    self.pending.drain(..5);
+                    let page = decode_page(&self.pending[2..command_len], digits);
+                    self.pending.drain(..command_len);
                     match page {
-                        Some(page) if page < FLASH_PAGE_COUNT => {
+                        Some(page) if page < self.platform.flash_page_count() => {
                             let start = page * FLASH_PAGE_SIZE;
                             let data = self.flash[start..start + FLASH_PAGE_SIZE].to_vec();
                             self.respond_data(&data);
@@ -131,18 +159,19 @@ impl MockBootloader {
                     }
                 }
                 b'P' => {
-                    if self.pending.len() < 5 + FLASH_PAGE_SIZE * 2 {
+                    let command_len = 2 + digits;
+                    let total_len = command_len + FLASH_PAGE_SIZE * 2;
+                    if self.pending.len() < total_len {
                         return;
                     }
-                    let page = decode_page(&self.pending[2..5]);
+                    let page = decode_page(&self.pending[2..command_len], digits);
                     let mut data = vec![0u8; FLASH_PAGE_SIZE];
                     let decoded =
-                        hex_decode_into(&self.pending[5..5 + FLASH_PAGE_SIZE * 2], &mut data)
-                            .is_ok();
-                    self.pending.drain(..5 + FLASH_PAGE_SIZE * 2);
+                        hex_decode_into(&self.pending[command_len..total_len], &mut data).is_ok();
+                    self.pending.drain(..total_len);
 
                     match (page, decoded) {
-                        (Some(page), true) if page < FLASH_PAGE_COUNT => {
+                        (Some(page), true) if page < self.platform.flash_page_count() => {
                             let start = page * FLASH_PAGE_SIZE;
                             self.flash[start..start + FLASH_PAGE_SIZE].copy_from_slice(&data);
                             self.respond_checksum(&data);
@@ -159,43 +188,46 @@ impl MockBootloader {
                     if self.pending.len() < 4 {
                         return;
                     }
-                    let block = decode_block(&self.pending[2..4]);
+                    let block =
+                        decode_block(&self.pending[2..4], self.platform.eeprom_block_count());
                     self.pending.drain(..4);
                     match block {
                         Some(block) => {
-                            let start = block * 32;
-                            let data = self.eeprom[start..start + 32].to_vec();
+                            let start = block * EEPROM_BLOCK_SIZE;
+                            let data = self.eeprom[start..start + EEPROM_BLOCK_SIZE].to_vec();
                             self.respond_data(&data);
                         }
                         None => self.respond(b"<?"),
                     }
                 }
                 b'Z' => {
-                    if self.pending.len() < 4 + 32 * 2 {
+                    let total_len = 4 + EEPROM_BLOCK_SIZE * 2;
+                    if self.pending.len() < total_len {
                         return;
                     }
-                    let block = decode_block(&self.pending[2..4]);
-                    let mut data = vec![0u8; 32];
-                    let decoded = hex_decode_into(&self.pending[4..4 + 32 * 2], &mut data).is_ok();
-                    self.pending.drain(..4 + 32 * 2);
+                    let block =
+                        decode_block(&self.pending[2..4], self.platform.eeprom_block_count());
+                    let mut data = vec![0u8; EEPROM_BLOCK_SIZE];
+                    let decoded = hex_decode_into(&self.pending[4..total_len], &mut data).is_ok();
+                    self.pending.drain(..total_len);
 
                     match (block, decoded) {
                         (Some(block), true) => {
-                            let start = block * 32;
-                            self.eeprom[start..start + 32].copy_from_slice(&data);
+                            let start = block * EEPROM_BLOCK_SIZE;
+                            self.eeprom[start..start + EEPROM_BLOCK_SIZE].copy_from_slice(&data);
                             self.respond_checksum(&data);
                         }
                         _ => self.respond(b"<?"),
                     }
                 }
                 b'W' => {
-                    if self.pending.len() < 2 + EEPROM_SIZE * 2 {
+                    let total_len = 2 + self.platform.eeprom_size * 2;
+                    if self.pending.len() < total_len {
                         return;
                     }
-                    let mut data = vec![0u8; EEPROM_SIZE];
-                    let decoded =
-                        hex_decode_into(&self.pending[2..2 + EEPROM_SIZE * 2], &mut data).is_ok();
-                    self.pending.drain(..2 + EEPROM_SIZE * 2);
+                    let mut data = vec![0u8; self.platform.eeprom_size];
+                    let decoded = hex_decode_into(&self.pending[2..total_len], &mut data).is_ok();
+                    self.pending.drain(..total_len);
 
                     if decoded {
                         self.eeprom.copy_from_slice(&data);
@@ -213,7 +245,10 @@ impl MockBootloader {
     }
 }
 
-fn decode_page(ascii: &[u8]) -> Option<usize> {
+fn decode_page(ascii: &[u8], digits: usize) -> Option<usize> {
+    if ascii.len() != digits {
+        return None;
+    }
     let mut page = 0usize;
     for &byte in ascii {
         page = (page << 4) | usize::from(crate::codec::parse_hex_digit(byte).ok()?);
@@ -221,9 +256,9 @@ fn decode_page(ascii: &[u8]) -> Option<usize> {
     Some(page)
 }
 
-fn decode_block(ascii: &[u8]) -> Option<usize> {
-    let block = decode_page(ascii)?;
-    (block < crate::codec::EEPROM_BLOCK_COUNT).then_some(block)
+fn decode_block(ascii: &[u8], block_count: usize) -> Option<usize> {
+    let block = decode_page(ascii, 2)?;
+    (block < block_count).then_some(block)
 }
 
 impl Transport for MockBootloader {

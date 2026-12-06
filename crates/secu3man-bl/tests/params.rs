@@ -205,6 +205,28 @@ fn plan_record_write_touches_only_changed_blocks_and_preserves_edges() {
 }
 
 #[test]
+fn plan_record_write_works_on_2k_eeprom_and_requires_last_block() {
+    let record = &TOWN_003[TOWN_V49_RECORD_OFFSET..TOWN_V49_RECORD_OFFSET + TOWN_V49_RECORD_SIZE];
+
+    let current = vec![0xffu8; 2048];
+    let plan = plan_record_write(&current, record).unwrap();
+    assert_eq!(plan.image.len(), 2048);
+    assert!(plan.blocks.iter().all(|(block, _)| *block <= 18));
+
+    let too_short = vec![0xffu8; 579];
+    assert_eq!(
+        plan_record_write(&too_short, record),
+        Err(ParameterError::TooShort {
+            len: 579,
+            need: 608
+        })
+    );
+
+    let exact = vec![0xffu8; 608];
+    assert_eq!(plan_record_write(&exact, record).unwrap().image.len(), 608);
+}
+
+#[test]
 fn write_plan_through_mock_matches_readback() {
     let mut current = vec![0xffu8; secu3man_bl::EEPROM_SIZE];
     current[..TOWN_003.len()].copy_from_slice(TOWN_003);
