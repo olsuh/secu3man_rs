@@ -83,6 +83,11 @@ pub enum ParameterError {
         /// Требуемый размер поля.
         need: usize,
     },
+    /// Размер входных данных не соответствует ни payload, ни записи, ни образу.
+    InvalidInputLength {
+        /// Фактическая длина.
+        len: usize,
+    },
 }
 
 impl core::fmt::Display for ParameterError {
@@ -98,6 +103,11 @@ impl core::fmt::Display for ParameterError {
             Self::FieldOutOfRange { offset, need } => {
                 write!(f, "поле по смещению {offset} требует {need} байт")
             }
+            Self::InvalidInputLength { len } => write!(
+                f,
+                "размер {len} байт: ожидается payload {TOWN_V49_PAYLOAD_SIZE}, \
+                 запись {TOWN_V49_RECORD_SIZE} или образ EEPROM не меньше {TOWN_V49_EEPROM_MIN}"
+            ),
         }
     }
 }
@@ -275,6 +285,112 @@ pub fn parse_eeprom_or_record(data: &[u8]) -> Result<TownV49Parameters, Paramete
     } else {
         parse_record(data)
     }
+}
+
+/// Что именно было во входном файле для записи параметров.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterInputKind {
+    /// Голый payload 576 байт без CRC; CRC будет вычислен.
+    Payload,
+    /// Готовая запись 578 байт с проверенным CRC.
+    Record,
+    /// Образ EEPROM: запись берётся с absolute offset 1.
+    Eeprom,
+}
+
+impl ParameterInputKind {
+    /// Короткое описание для журнала CLI.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Payload => "payload 576 байт, CRC будет вычислен",
+            Self::Record => "готовая запись 578 байт с верным CRC",
+            Self::Eeprom => "образ EEPROM, запись с offset 1",
+        }
+    }
+}
+
+/// Приводит входной файл к записи `TOWN_V49` с проверенным CRC.
+///
+/// Поддерживаются три формы:
+/// - payload 576 байт — CRC считается и дописывается;
+/// - запись 578 байт — CRC обязан сойтись;
+/// - образ EEPROM 579 байт и больше — берётся запись с offset 1, CRC обязан
+///   сойтись.
+pub fn record_from_input(
+    input: &[u8],
+) -> Result<([u8; TOWN_V49_RECORD_SIZE], ParameterInputKind), ParameterError> {
+    match input.len() {
+        TOWN_V49_PAYLOAD_SIZE => {
+            let mut record = [0u8; TOWN_V49_RECORD_SIZE];
+            record[..TOWN_V49_PAYLOAD_SIZE].copy_from_slice(input);
+            let crc = crc16(&record[..TOWN_V49_PAYLOAD_SIZE]);
+            record[TOWN_V49_PAYLOAD_SIZE..].copy_from_slice(&crc.to_le_bytes());
+            Ok((record, ParameterInputKind::Payload))
+        }
+        TOWN_V49_RECORD_SIZE => {
+            validate_record(input)?;
+            let mut record = [0u8; TOWN_V49_RECORD_SIZE];
+            record.copy_from_slice(input);
+            Ok((record, ParameterInputKind::Record))
+        }
+        len if len > TOWN_V49_RECORD_SIZE => {
+            let record = input
+                .get(TOWN_V49_RECORD_OFFSET..TOWN_V49_EEPROM_MIN)
+                .ok_or(ParameterError::InvalidInputLength { len })?;
+            validate_record(record)?;
+            let mut copy = [0u8; TOWN_V49_RECORD_SIZE];
+            copy.copy_from_slice(record);
+            Ok((copy, ParameterInputKind::Eeprom))
+        }
+        len => Err(ParameterError::InvalidInputLength { len }),
+    }
+}
+
+/// План записи параметров: итоговый образ EEPROM и только изменённые блоки.
+///
+/// Байт 0 EEPROM и хвост последнего блока за пределами записи сохраняются из
+/// текущего образа. Записывать нужно ровно `blocks`; `image` служит эталоном
+/// для проверки чтением обратно.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordWritePlan {
+    /// Полный образ EEPROM после записи.
+    pub image: Vec<u8>,
+    /// Изменённые блоки `(номер, 32 байта)` в порядке возрастания.
+    pub blocks: Vec<(usize, [u8; crate::codec::EEPROM_BLOCK_SIZE])>,
+}
+
+/// Строит план записи записи `TOWN_V49` поверх текущего образа EEPROM.
+pub fn plan_record_write(current: &[u8], record: &[u8]) -> Result<RecordWritePlan, ParameterError> {
+    let current = current
+        .get(..crate::codec::EEPROM_SIZE)
+        .ok_or(ParameterError::TooShort {
+            len: current.len(),
+            need: crate::codec::EEPROM_SIZE,
+        })?;
+    if record.len() != TOWN_V49_RECORD_SIZE {
+        return Err(ParameterError::InvalidInputLength { len: record.len() });
+    }
+    validate_record(record)?;
+
+    let mut image = current.to_vec();
+    image[TOWN_V49_RECORD_OFFSET..TOWN_V49_EEPROM_MIN].copy_from_slice(record);
+
+    let block_size = crate::codec::EEPROM_BLOCK_SIZE;
+    let first_block = TOWN_V49_RECORD_OFFSET / block_size;
+    let last_block = (TOWN_V49_EEPROM_MIN - 1) / block_size;
+    let mut blocks = Vec::new();
+
+    for block in first_block..=last_block {
+        let start = block * block_size;
+        let end = start + block_size;
+        if image[start..end] != current[start..end] {
+            let mut data = [0u8; crate::codec::EEPROM_BLOCK_SIZE];
+            data.copy_from_slice(&image[start..end]);
+            blocks.push((block, data));
+        }
+    }
+
+    Ok(RecordWritePlan { image, blocks })
 }
 
 impl TownV49Parameters {

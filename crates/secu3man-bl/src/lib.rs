@@ -30,6 +30,6 @@ pub use codec::{
     FLASH_TOTAL_SIZE, SIGNATURE_LEN,
 };
 pub use params::{
-    parse_eeprom, parse_eeprom_or_record, parse_record, CkpsCompatibilityError, ParameterError,
-    TownV49Parameters,
+    parse_eeprom, parse_eeprom_or_record, parse_record, plan_record_write, record_from_input,
+    CkpsCompatibilityError, ParameterError, ParameterInputKind, RecordWritePlan, TownV49Parameters,
 };

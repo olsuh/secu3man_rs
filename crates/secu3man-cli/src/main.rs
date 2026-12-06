@@ -9,8 +9,8 @@ mod transport;
 use secu3man_bl::client::{Bootloader, Config, StdDelay, Transport};
 use secu3man_bl::mock::MockBootloader;
 use secu3man_bl::params::{
-    parse_eeprom, parse_eeprom_or_record, TownV49Parameters, TOWN_V49_RECORD_OFFSET,
-    TOWN_V49_RECORD_SIZE,
+    parse_eeprom, parse_eeprom_or_record, parse_record, plan_record_write, record_from_input,
+    TownV49Parameters, TOWN_V49_RECORD_OFFSET, TOWN_V49_RECORD_SIZE,
 };
 use secu3man_bl::{
     EEPROM_SIZE, FLASH_APP_SIZE, FLASH_BOOTLOADER_SIZE, FLASH_PAGE_COUNT, FLASH_PAGE_SIZE,
@@ -36,6 +36,7 @@ struct Options {
     mock: bool,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    backup: Option<PathBuf>,
     start_page: usize,
     count: Option<usize>,
     yes: bool,
@@ -84,6 +85,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "read-eeprom" => command_read_eeprom(&mut client, &options),
         "write-eeprom" => command_write_eeprom(&mut client, &options),
         "read-params" | "params" => command_read_params(&mut client, &options),
+        "write-params" => command_write_params(&mut client, &options),
         "exit" => {
             client.exit()?;
             eprintln!("загрузчик вышел, плата перезапускается");
@@ -114,6 +116,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn 
             "--mock" => options.mock = true,
             "--input" | "-i" => options.input = Some(PathBuf::from(value("--input")?)),
             "--output" | "-o" => options.output = Some(PathBuf::from(value("--output")?)),
+            "--backup" => options.backup = Some(PathBuf::from(value("--backup")?)),
             "--start-page" => options.start_page = value("--start-page")?.parse()?,
             "--count" => options.count = Some(value("--count")?.parse()?),
             "--pages" => options.count = Some(value("--pages")?.parse()?),
@@ -319,6 +322,110 @@ fn command_check_params(options: &Options) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn command_write_params(client: &mut Client, options: &Options) -> Result<(), Box<dyn Error>> {
+    if !options.yes && !options.dry_run {
+        return Err("запись параметров требует явного --yes".into());
+    }
+
+    let path = options
+        .input
+        .as_ref()
+        .ok_or("для write-params нужен --input")?;
+    let input = fs::read(path)?;
+    let (record, kind) = record_from_input(&input)?;
+    let new_params = parse_record(&record)?;
+
+    let current = if options.classic {
+        client.read_eeprom_classic()?
+    } else {
+        client.read_eeprom()?
+    };
+
+    match parse_eeprom(&current) {
+        Ok(params) => eprintln!(
+            "текущая запись: колесо {} / {} пропусков, каналов {}, CRC 0x{:04X}",
+            params.wheel_teeth, params.missing_teeth, params.channel_count, params.crc
+        ),
+        Err(error) => eprintln!("внимание: текущая запись не разбирается: {error}"),
+    }
+    eprintln!(
+        "новая запись ({}): колесо {} / {} пропусков, каналов {}, CRC 0x{:04X}",
+        kind.description(),
+        new_params.wheel_teeth,
+        new_params.missing_teeth,
+        new_params.channel_count,
+        new_params.crc
+    );
+    if let Err(error) = new_params.check_ckps() {
+        eprintln!("внимание: новая геометрия не поддерживается декодером CKPS: {error}");
+    }
+
+    let plan = plan_record_write(&current, &record)?;
+    if plan.blocks.is_empty() {
+        eprintln!("запись уже совпадает с EEPROM, писать нечего");
+        return Ok(());
+    }
+    let block_list = plan
+        .blocks
+        .iter()
+        .map(|(block, _)| block.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("изменится блоков: {} ({block_list})", plan.blocks.len());
+
+    if options.dry_run {
+        eprintln!("dry-run: параметры не записаны");
+        return Ok(());
+    }
+
+    let backup = options
+        .backup
+        .as_ref()
+        .ok_or("для записи параметров нужен --backup FILE (полный образ EEPROM)")?;
+    if backup == path {
+        return Err("--backup не должен совпадать с --input".into());
+    }
+    fs::write(backup, &current)?;
+    eprintln!(
+        "резервная копия EEPROM: {} байт в {}",
+        current.len(),
+        backup.display()
+    );
+
+    for (block, data) in &plan.blocks {
+        if let Err(error) = client.write_eeprom_block(*block, data) {
+            return Err(format!(
+                "запись блока {block} не удалась: {error}; EEPROM мог остаться \
+                 частично записанным, восстановите из {}",
+                backup.display()
+            )
+            .into());
+        }
+    }
+
+    let readback = if options.classic {
+        client.read_eeprom_classic()?
+    } else {
+        client.read_eeprom()?
+    };
+    if readback != plan.image {
+        return Err(format!(
+            "проверка EEPROM после записи параметров не сошлась; \
+             восстановите из {}",
+            backup.display()
+        )
+        .into());
+    }
+
+    let verified = parse_eeprom(&readback)?;
+    eprintln!(
+        "параметры записаны и проверены: {} блоков, CRC 0x{:04X}",
+        plan.blocks.len(),
+        verified.crc
+    );
+    Ok(())
+}
+
 fn print_town_v49(params: &TownV49Parameters) {
     println!("Запись TOWN_V49 (SECU-3 v4.9), EEPROM offset 1, payload 576 байт");
     println!("CRC-16: 0x{:04X} — верный", params.crc);
@@ -452,16 +559,21 @@ secu3man_rs — загрузчик SECU-3 (ATmega1284P, протокол seculdr
               [-o FILE]         сохранить 578-байтовую запись
               [--classic]
   check-params -i FILE          разобрать дамп EEPROM или готовую запись
+  write-params -i FILE --yes    записать запись TOWN_V49
+              --backup FILE     обязательная резервная копия EEPROM
+              [--dry-run] [--classic]
   exit                          выйти из загрузчика (!T)
 
-Параметры (read-params/check-params) только читаются: команды ничего
-не пишут в EEPROM, flash и не применяют настройки к двигателю.
+read-params и check-params только читают. write-params меняет только запись
+параметров: байт 0 и хвост EEPROM за записью сохраняются, пишутся лишь
+изменённые блоки, затем весь EEPROM читается обратно и сверяется.
 
 Безопасность:
   * запись невозможна без --yes;
   * write-flash отказывается писать последние {FLASH_BOOTLOADER_SIZE} байт flash;
   * после каждой записанной страницы выполняется чтение обратно;
-  * образ короче страницы дополняется сохранением уже лежащих за ним байт.
+  * образ короче страницы дополняется сохранением уже лежащих за ним байт;
+  * write-params требует --backup и проверяет CRC до и после записи.
 
 Размеры: flash {FLASH_TOTAL_SIZE} байт, приложение {FLASH_APP_SIZE} байт,
 страница {FLASH_PAGE_SIZE} байт, EEPROM {EEPROM_SIZE} байт."
